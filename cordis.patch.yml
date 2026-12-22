@@ -1,0 +1,4 @@
+# DSH Link: one host-only plugin row.
+- insert:
+    - id: dsh-link
+      name: dsh-link-plugin
