@@ -17,7 +17,18 @@ import QRCode from 'qrcode'
 export const name = 'dsh-link'
 export const inject = ['webServer', 'credentials']
 
-const VERSION = '1.0.0'
+const pluginDir = path.dirname(fileURLToPath(import.meta.url))
+const VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(pluginDir, 'package.json'), 'utf8'))
+    if (typeof pkg?.version === 'string' && pkg.version.trim()) return pkg.version.trim()
+  } catch {}
+  return '1.0.0'
+})()
+const UPDATE_REPO = String(process.env.DSH_LINK_UPDATE_REPO || 'zzw1996/dsh-link-plugin').trim()
+const UPDATE_BRANCH = String(process.env.DSH_LINK_UPDATE_BRANCH || 'main').trim()
+const UPDATE_CHECK_TTL_MS = 30 * 60 * 1000
+const UPDATE_FILES = ['index.js', 'client.js', 'package.json', 'cordis.patch.yml', 'README.md']
 const stateDir = path.join(os.homedir(), '.dsh', 'dsh-link')
 const portFile = path.join(stateDir, 'gateway.json')
 const adminFile = path.join(stateDir, 'admin-secret')
@@ -52,9 +63,20 @@ const streamClients = new Map()
 const liveBroadcastQueued = new Set()
 let tunnelStatus = { url: null, online: false, checkedAt: 0, error: null }
 let tunnelCheckInFlight = false
-let relayAbort = null
+let relayAborts = new Set()
 let relayActive = false
 let relayStatus = { configured: false, connected: false, url: null, publicUrl: null, error: null }
+let updateStatus = {
+  currentVersion: VERSION,
+  latestVersion: null,
+  hasUpdate: false,
+  checkedAt: 0,
+  updating: false,
+  needsRestart: false,
+  updatedTo: null,
+  error: null,
+}
+let updateCheckInFlight = false
 
 function ensureState() {
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
@@ -265,9 +287,18 @@ function projectNameFor(cwd) {
 function mapMessages(page) {
   const out = []
   const records = Array.isArray(page?.records) ? page.records : []
-  for (const record of records) {
-    const ev = record && record.event ? record.event : record
-    if (!ev || !ev.type || !Number.isFinite(ev.seq)) continue
+  const sorted = [...records]
+    .map((record) => (record && record.event ? record.event : record))
+    .filter((ev) => ev && ev.type && Number.isFinite(ev.seq))
+    .sort((a, b) => a.seq - b.seq)
+  let currentTurn = null
+  let turnTokens = 0
+  for (const ev of sorted) {
+    if (ev.type === 'turn/start') {
+      currentTurn = Number.isFinite(ev.data?.turn) ? ev.data.turn : null
+      turnTokens = 0
+      continue
+    }
     if (ev.type === 'user/message') {
       if (ev.data?.source?.kind !== 'user') continue
       const text = blocksText(ev.data.content)
@@ -276,12 +307,123 @@ function mapMessages(page) {
         out.push({ id: `s${ev.seq}`, seq: ev.seq, role: 'user', text, time: ev.time || null, attachments })
       }
     } else if (ev.type === 'assistant/message') {
+      if (Number.isFinite(ev.data?.turn) && ev.data.turn !== currentTurn) {
+        currentTurn = ev.data.turn
+        turnTokens = 0
+      }
+      const u = ev.data?.usage
+      if (u && typeof u === 'object') {
+        const inp = Number(u.inputTokens) || 0
+        const outTok = Number(u.outputTokens) || 0
+        const cRead = Number(u.cacheReadTokens) || 0
+        const cWrite = Number(u.cacheWriteTokens) || 0
+        turnTokens += Number(u.totalTokens) || (inp + outTok + cRead + cWrite)
+      }
       const text = blocksText(ev.data?.message?.content, { onlyText: true })
-      if (text.trim()) out.push({ id: `s${ev.seq}`, seq: ev.seq, role: 'assistant', text, time: ev.time || null })
+      if (text.trim()) {
+        out.push({
+          id: `s${ev.seq}`,
+          seq: ev.seq,
+          role: 'assistant',
+          text,
+          time: ev.time || null,
+          ...(turnTokens > 0 ? { usageTokens: turnTokens } : {}),
+        })
+      }
     }
   }
-  out.sort((a, b) => a.seq - b.seq)
   return out
+}
+
+function extractSessionStats(page, contextWindow = 1_000_000) {
+  const records = Array.isArray(page?.records) ? page.records : []
+  let turnStartCount = 0
+  const turnSet = new Set()
+  let steps = 0
+  let inputTokens = 0
+  let outputTokens = 0
+  let cacheReadTokens = 0
+  let cacheWriteTokens = 0
+  let totalTokens = 0
+  let lastPromptTokens = 0
+  let speedOutTokens = 0
+  let speedDurationMs = 0
+
+  for (const record of records) {
+    const ev = record && record.event ? record.event : record
+    if (!ev || !ev.type) continue
+    if (ev.type === 'turn/start') {
+      turnStartCount += 1
+      if (Number.isFinite(ev.data?.turn)) turnSet.add(ev.data.turn)
+    } else if (ev.type === 'assistant/message') {
+      steps += 1
+      if (Number.isFinite(ev.data?.turn)) turnSet.add(ev.data.turn)
+      const u = ev.data?.usage
+      if (u && typeof u === 'object') {
+        const inp = Number(u.inputTokens) || 0
+        const out = Number(u.outputTokens) || 0
+        const cRead = Number(u.cacheReadTokens) || 0
+        const cWrite = Number(u.cacheWriteTokens) || 0
+        const tot = Number(u.totalTokens) || (inp + out + cRead + cWrite)
+        inputTokens += inp
+        outputTokens += out
+        cacheReadTokens += cRead
+        cacheWriteTokens += cWrite
+        totalTokens += tot
+        const prompt = inp + cRead + cWrite
+        if (prompt > 0) lastPromptTokens = prompt
+
+        const stream = Array.isArray(ev.data?.stream) ? ev.data.stream : null
+        if (stream && out > 0) {
+          let t0 = Infinity
+          let t1 = 0
+          for (const chunk of stream) {
+            if (!chunk || typeof chunk !== 'object') continue
+            if (typeof chunk.time === 'number') {
+              if (chunk.time < t0) t0 = chunk.time
+              if (chunk.time > t1) t1 = chunk.time
+            }
+            if (typeof chunk.time0 === 'number') {
+              const dtSum = Array.isArray(chunk.dt)
+                ? chunk.dt.reduce((acc, v) => acc + (Number(v) || 0), 0)
+                : 0
+              const end = chunk.time0 + dtSum
+              if (chunk.time0 < t0) t0 = chunk.time0
+              if (end > t1) t1 = end
+            }
+          }
+          if (t1 > t0) {
+            speedOutTokens += out
+            speedDurationMs += (t1 - t0)
+          }
+        }
+      }
+    }
+  }
+
+  const turns = Math.max(turnStartCount, turnSet.size)
+  const promptTotal = inputTokens + cacheReadTokens + cacheWriteTokens
+  const cacheHitRate = promptTotal > 0 ? Math.round((cacheReadTokens / promptTotal) * 100) : null
+  const tokPerSec = speedDurationMs > 0 ? Math.round(speedOutTokens / (speedDurationMs / 1000)) : null
+  const win = Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 1_000_000
+  const contextPercent = lastPromptTokens > 0
+    ? Math.min(100, Math.round((lastPromptTokens / win) * 100))
+    : null
+
+  return {
+    turns,
+    steps,
+    tokPerSec,
+    totalTokens,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    cacheHitRate,
+    contextTokens: lastPromptTokens,
+    contextWindow: win,
+    contextPercent,
+  }
 }
 
 function mapAttachments(blocks) {
@@ -573,10 +715,10 @@ async function handleRelayJob(cfg, job) {
 
 function stopRelayClient() {
   relayActive = false
-  if (relayAbort) {
-    try { relayAbort.abort() } catch {}
-    relayAbort = null
+  for (const controller of relayAborts) {
+    try { controller.abort() } catch {}
   }
+  relayAborts.clear()
 }
 
 function startRelayClient() {
@@ -589,11 +731,17 @@ function startRelayClient() {
   relayActive = true
   const pub = relayPublicUrl(cfg)
   relayStatus = { configured: true, connected: false, url: cfg.url, publicUrl: pub, error: null }
-  ;(async () => {
+  const RELAY_POLL_CONCURRENCY = 2
+  const runWorker = async () => {
     let backoff = 1500
     while (relayActive) {
       const controller = new AbortController()
-      relayAbort = controller
+      relayAborts.add(controller)
+      let timedOut = false
+      const pollTimer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, 35_000)
       try {
         const res = await fetch(`${cfg.url}/relay-internal/${cfg.relayId}/poll`, {
           headers: { 'x-relay-secret': cfg.relaySecret },
@@ -613,12 +761,22 @@ function startRelayClient() {
         }
       } catch (err) {
         if (!relayActive) break
+        if (timedOut) {
+          await new Promise((r) => setTimeout(r, 300))
+          continue
+        }
         relayStatus = { configured: true, connected: false, url: cfg.url, publicUrl: pub, error: String(err?.message || err) }
         await new Promise((r) => setTimeout(r, backoff))
         backoff = Math.min(backoff * 1.8, 30_000)
+      } finally {
+        clearTimeout(pollTimer)
+        relayAborts.delete(controller)
       }
     }
-  })()
+  }
+  for (let i = 0; i < RELAY_POLL_CONCURRENCY; i++) {
+    runWorker()
+  }
 }
 
 function readPublicUrl() {
@@ -742,7 +900,139 @@ function webInfo() {
     balanceSource: lastBalanceSource || (readBalanceApiKey() ? (String(process.env.DEEPSEEK_API_KEY || '').trim() ? 'env' : 'file') : null),
     lowBalanceThreshold: LOW_BALANCE_THRESHOLD,
     relay: relayStatus,
+    update: { ...updateStatus },
     webRegistered,
+  }
+}
+
+function compareSemver(a, b) {
+  const parse = (v) => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map((n) => Number.parseInt(n, 10) || 0)
+  const pa = parse(a)
+  const pb = parse(b)
+  const len = Math.max(pa.length, pb.length, 3)
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0
+    const db = pb[i] || 0
+    if (da > db) return 1
+    if (da < db) return -1
+  }
+  return 0
+}
+
+async function fetchRemoteText(url, timeoutMs = 10_000) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const res = await fetch(url, {
+      headers: { 'cache-control': 'no-cache', 'user-agent': `dsh-link-plugin/${VERSION}` },
+      signal: controller.signal,
+    })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return await res.text()
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function checkPluginUpdate(force = false) {
+  if (!UPDATE_REPO) return updateStatus
+  if (updateStatus.needsRestart) return updateStatus
+  if (!force && updateStatus.checkedAt && Date.now() - updateStatus.checkedAt < UPDATE_CHECK_TTL_MS) {
+    return updateStatus
+  }
+  if (updateCheckInFlight) return updateStatus
+  updateCheckInFlight = true
+  try {
+    const cacheBust = Date.now()
+    let rawPkgText = null
+    try {
+      rawPkgText = await fetchRemoteText(
+        `https://raw.githubusercontent.com/${UPDATE_REPO}/${UPDATE_BRANCH}/package.json?t=${cacheBust}`,
+        8000,
+      )
+    } catch {
+      const apiText = await fetchRemoteText(
+        `https://api.github.com/repos/${UPDATE_REPO}/contents/package.json?ref=${encodeURIComponent(UPDATE_BRANCH)}`,
+        8000,
+      )
+      const apiJson = JSON.parse(apiText)
+      if (apiJson?.content) {
+        rawPkgText = Buffer.from(String(apiJson.content).replace(/\s+/g, ''), 'base64').toString('utf8')
+      }
+    }
+    const remotePkg = JSON.parse(rawPkgText || '{}')
+    const latestVersion = typeof remotePkg?.version === 'string' ? remotePkg.version.trim() : null
+    const hasUpdate = Boolean(latestVersion && compareSemver(latestVersion, VERSION) > 0)
+    updateStatus = {
+      ...updateStatus,
+      currentVersion: VERSION,
+      latestVersion: latestVersion || updateStatus.latestVersion,
+      hasUpdate,
+      checkedAt: Date.now(),
+      error: null,
+    }
+  } catch {
+    // Silent on offline/network error: never show a bogus update prompt when offline.
+    updateStatus = {
+      ...updateStatus,
+      checkedAt: Date.now(),
+      hasUpdate: false,
+    }
+  } finally {
+    updateCheckInFlight = false
+  }
+  return updateStatus
+}
+
+async function applyPluginUpdate() {
+  if (updateStatus.updating) throw new Error('正在更新中，请稍候')
+  await checkPluginUpdate(true)
+  if (!updateStatus.hasUpdate || !updateStatus.latestVersion) {
+    throw new Error('当前已是最新版本，无需更新')
+  }
+  const targetVersion = updateStatus.latestVersion
+  updateStatus = { ...updateStatus, updating: true, error: null }
+  try {
+    const cacheBust = Date.now()
+    const downloaded = []
+    for (const file of UPDATE_FILES) {
+      const url = `https://raw.githubusercontent.com/${UPDATE_REPO}/${UPDATE_BRANCH}/${file}?t=${cacheBust}`
+      const content = await fetchRemoteText(url, 15_000)
+      if (!content || content.trim().length === 0) {
+        throw new Error(`下载 ${file} 失败（内容为空）`)
+      }
+      if (file === 'package.json') {
+        const parsed = JSON.parse(content)
+        if (parsed?.name !== 'dsh-link-plugin') {
+          throw new Error('远端 package.json 校验失败')
+        }
+      }
+      downloaded.push({ file, content })
+    }
+    for (const { file, content } of downloaded) {
+      const dest = path.join(pluginDir, file)
+      const tmp = `${dest}.${process.pid}.tmp`
+      fs.writeFileSync(tmp, content, 'utf8')
+      fs.renameSync(tmp, dest)
+    }
+    updateStatus = {
+      currentVersion: VERSION,
+      latestVersion: targetVersion,
+      hasUpdate: false,
+      checkedAt: Date.now(),
+      updating: false,
+      needsRestart: true,
+      updatedTo: targetVersion,
+      error: null,
+    }
+    return updateStatus
+  } catch (error) {
+    updateStatus = {
+      ...updateStatus,
+      updating: false,
+      error: String(error?.message || error),
+    }
+    throw error
   }
 }
 
@@ -959,6 +1249,21 @@ async function webHandler(req, res) {
     json(res, 200, webInfo())
     return
   }
+  if (req.method === 'GET' && target.pathname === `${webPrefix}/update/check`) {
+    const force = target.searchParams.get('force') === '1'
+    await checkPluginUpdate(force)
+    json(res, 200, webInfo())
+    return
+  }
+  if (req.method === 'POST' && target.pathname === `${webPrefix}/update/apply`) {
+    try {
+      await applyPluginUpdate()
+      json(res, 200, webInfo())
+    } catch (error) {
+      json(res, 400, { error: String(error?.message || error), update: { ...updateStatus } })
+    }
+    return
+  }
   if (req.method === 'GET' && target.pathname === `${webPrefix}/qr.png`) {
     const link = currentPairLink()
     if (!link) { json(res, 404, { error: '没有有效的配对码，请刷新生成' }); return }
@@ -1057,7 +1362,11 @@ async function route(req, res) {
 
   if (req.method === 'GET' && parts.length === 2 && parts[1] === 'sessions') {
     const items = await getSessionList(true)
-    const sessions = items.map(mapSummary).filter((s) => !s.blank).sort((a, b) => b.updatedAt - a.updatedAt)
+    const sessions = items
+      .filter((s) => !s.archived && !s.projections?.values?.archived)
+      .map(mapSummary)
+      .filter((s) => !s.blank)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
     return json(res, 200, { sessions, serverTime: Date.now() })
   }
 
@@ -1077,12 +1386,25 @@ async function route(req, res) {
     }
     const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 120) : undefined
     const request = {}
-    if (cwd) request.cwd = cwd
-    if (title) request.title = title
+    if (cwd) {
+      let workspaceId = null
+      try {
+        const wsResult = await dshRpc('workspace/create', { request: { path: cwd } })
+        workspaceId = wsResult?.workspace?.workspaceId || wsResult?.workspaceId || null
+      } catch { /* fall back to standalone cwd if workspace/create is unavailable */ }
+      if (workspaceId) {
+        request.workspaceId = workspaceId
+      } else {
+        request.cwd = cwd
+      }
+    }
     const created = await dshRpc('session/create', { request })
     listCache = { at: 0, items: null }
     const rawSession = created?.session || created
     const sessionId = rawSession?.sessionId || created?.sessionId
+    if (sessionId && title) {
+      try { await dshRpc('session/rename', { request: { sessionId, title } }) } catch { /* optional */ }
+    }
     let summary = null
     if (sessionId) {
       try {
@@ -1236,6 +1558,7 @@ async function route(req, res) {
         running,
         live: liveSnapshot(sessionId),
         modelSelection: summary ? modelSelectionForSession(summary) : null,
+        stats: extractSessionStats(page),
       })
     }
     if (req.method === 'POST') {
@@ -1302,21 +1625,17 @@ async function route(req, res) {
     let body = {}
     try { body = await readJson(req) } catch { body = {} }
     const archived = body.archived === undefined ? true : Boolean(body.archived)
-    await dshRpc('session/archive', { request: { sessionId: parts[2], archived } })
+    if (archived) {
+      await dshRpc('workspace/archiveSession', { request: { sessionId: parts[2], stopActivity: true } })
+    } else {
+      await dshRpc('workspace/unarchiveSession', { request: { sessionId: parts[2] } })
+    }
     listCache = { at: 0, items: null }
     return json(res, 200, { ok: true, id: parts[2], archived })
   }
 
   if (req.method === 'DELETE' && parts.length === 3 && parts[1] === 'sessions') {
-    try {
-      await dshRpc('session/delete', { request: { sessionId: parts[2] } })
-    } catch (error) {
-      if (String(error?.message || '').includes('404')) {
-        await dshRpc('session/archive', { request: { sessionId: parts[2], archived: true } })
-      } else {
-        throw error
-      }
-    }
+    await dshRpc('workspace/archiveSession', { request: { sessionId: parts[2], stopActivity: true } })
     listCache = { at: 0, items: null }
     return json(res, 200, { ok: true, id: parts[2] })
   }
@@ -1353,6 +1672,7 @@ export function apply(ctx) {
   registerLiveEvents(ctx)
   refreshTunnelStatus().catch(() => {})
   fetchDeepSeekBalance().catch(() => {})
+  checkPluginUpdate(false).catch(() => {})
   tunnelTimer = setInterval(() => { refreshTunnelStatus().catch(() => {}) }, 10000)
   server = http.createServer(handle)
   server.on('error', (error) => { console.error('dsh-link server error:', error.message) })
@@ -1404,6 +1724,8 @@ export const _test = {
   projectNameFor,
   mapAttachments,
   mapMessages,
+  extractSessionStats,
+  compareSemver,
   normalizeBalancePayload,
   extractResolvedSecret,
   resolveBalanceApiKey,

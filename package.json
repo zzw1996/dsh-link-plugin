@@ -1,6 +1,6 @@
 {
   "name": "dsh-link-plugin",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "DSH Link: private gateway plugin connecting DeepSeek Harness to the native DSH Link iOS app",
   "license": "MIT",
   "keywords": [

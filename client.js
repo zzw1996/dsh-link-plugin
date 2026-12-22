@@ -69,6 +69,8 @@ window.__ModuleLoader__.load({
       const [balanceLoading, setBalanceLoading] = useState(false)
       const [copiedLink, setCopiedLink] = useState(false)
       const [revokingAll, setRevokingAll] = useState(false)
+      const [updatingPlugin, setUpdatingPlugin] = useState(false)
+      const [updateError, setUpdateError] = useState(null)
       const [tick, setTick] = useState(0)
 
       const refreshBalance = useCallback(async (force = false) => {
@@ -181,6 +183,21 @@ window.__ModuleLoader__.load({
         finally { setSavingKey(false) }
       }
 
+      async function applyPluginUpdateNow() {
+        setUpdatingPlugin(true)
+        setUpdateError(null)
+        try {
+          const r = await fetch('/dsh-link/update/apply', { method: 'POST' })
+          const j = await r.json()
+          if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`)
+          setInfo(j)
+        } catch (e) {
+          setUpdateError(e.message || '更新失败')
+        } finally {
+          setUpdatingPlugin(false)
+        }
+      }
+
       if (!info) {
         return h('div', { style: S.page },
           h('h1', { style: S.title }, 'DSH Link 手机连接'),
@@ -221,6 +238,40 @@ window.__ModuleLoader__.load({
               : '用 App 扫下面的二维码即可连接',
           })
         ),
+
+        info.update && (info.update.hasUpdate || info.update.needsRestart)
+          ? h('div', {
+              style: {
+                ...S.card,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 14,
+                flexWrap: 'wrap',
+                borderColor: info.update.needsRestart ? 'rgba(34,197,94,0.45)' : 'rgba(79,107,255,0.45)',
+                background: info.update.needsRestart ? 'rgba(34,197,94,0.08)' : 'rgba(79,107,255,0.08)',
+              },
+            },
+              h('div', null,
+                h('div', { style: { fontWeight: 650, fontSize: 15 } },
+                  info.update.needsRestart
+                    ? `插件已更新至 v${info.update.updatedTo || info.update.latestVersion}`
+                    : `发现插件新版本 v${info.update.latestVersion}`),
+                h('div', { style: { ...S.muted, marginTop: 3 } },
+                  info.update.needsRestart
+                    ? '请重启 DeepSeek Harness 桌面端使新版本生效。'
+                    : `当前版本 v${info.update.currentVersion || info.version || '1.0.0'}，点击右侧按钮即可手动更新。`),
+                updateError
+                  ? h('div', { style: { ...S.warning, marginTop: 4 } }, `更新失败：${updateError}`)
+                  : null),
+              info.update.hasUpdate && !info.update.needsRestart
+                ? h('button', {
+                    style: { ...S.button, marginRight: 0 },
+                    onClick: applyPluginUpdateNow,
+                    disabled: updatingPlugin || Boolean(info.update.updating),
+                  }, (updatingPlugin || info.update.updating) ? '正在更新…' : '立即更新')
+                : null)
+          : null,
 
         error ? h('div', { style: { ...S.warning, marginBottom: 12 } }, `状态读取失败：${error}`) : null,
 
