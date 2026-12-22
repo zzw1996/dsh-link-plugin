@@ -27,7 +27,7 @@ const VERSION = (() => {
 })()
 const UPDATE_REPO = String(process.env.DSH_LINK_UPDATE_REPO || 'zzw1996/dsh-link-plugin').trim()
 const UPDATE_BRANCH = String(process.env.DSH_LINK_UPDATE_BRANCH || 'main').trim()
-const UPDATE_CHECK_TTL_MS = 30 * 60 * 1000
+const UPDATE_CHECK_TTL_MS = 5 * 60 * 1000
 const UPDATE_FILES = ['index.js', 'client.js', 'package.json', 'cordis.patch.yml', 'README.md']
 const stateDir = path.join(os.homedir(), '.dsh', 'dsh-link')
 const portFile = path.join(stateDir, 'gateway.json')
@@ -865,6 +865,7 @@ function listLanUrls(port = server && server.address() ? server.address().port :
 function webInfo() {
   const active = pairing && pairing.expiresAt > Date.now()
   refreshTunnelStatus().catch(() => {})
+  checkPluginUpdate(false).catch(() => {})
   const devices = loadDevices()
   const port = server && server.address() ? server.address().port : null
   const lanUrls = listLanUrls(port)
