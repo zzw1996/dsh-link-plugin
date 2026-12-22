@@ -69,6 +69,7 @@ let relayStatus = { configured: false, connected: false, url: null, publicUrl: n
 let updateStatus = {
   currentVersion: VERSION,
   latestVersion: null,
+  releaseNotes: [],
   hasUpdate: false,
   checkedAt: 0,
   updating: false,
@@ -962,11 +963,16 @@ async function checkPluginUpdate(force = false) {
     }
     const remotePkg = JSON.parse(rawPkgText || '{}')
     const latestVersion = typeof remotePkg?.version === 'string' ? remotePkg.version.trim() : null
+    const rawNotes = remotePkg?.releaseNotes
+    const releaseNotes = Array.isArray(rawNotes)
+      ? rawNotes.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 8)
+      : (typeof rawNotes === 'string' && rawNotes.trim() ? [rawNotes.trim()] : [])
     const hasUpdate = Boolean(latestVersion && compareSemver(latestVersion, VERSION) > 0)
     updateStatus = {
       ...updateStatus,
       currentVersion: VERSION,
       latestVersion: latestVersion || updateStatus.latestVersion,
+      releaseNotes: hasUpdate ? releaseNotes : [],
       hasUpdate,
       checkedAt: Date.now(),
       error: null,
@@ -1018,6 +1024,7 @@ async function applyPluginUpdate() {
     updateStatus = {
       currentVersion: VERSION,
       latestVersion: targetVersion,
+      releaseNotes: updateStatus.releaseNotes || [],
       hasUpdate: false,
       checkedAt: Date.now(),
       updating: false,

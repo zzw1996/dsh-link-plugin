@@ -252,7 +252,7 @@ window.__ModuleLoader__.load({
                 background: info.update.needsRestart ? 'rgba(34,197,94,0.08)' : 'rgba(79,107,255,0.08)',
               },
             },
-              h('div', null,
+              h('div', { style: { flex: 1, minWidth: 220 } },
                 h('div', { style: { fontWeight: 650, fontSize: 15 } },
                   info.update.needsRestart
                     ? `插件已更新至 v${info.update.updatedTo || info.update.latestVersion}`
@@ -261,6 +261,10 @@ window.__ModuleLoader__.load({
                   info.update.needsRestart
                     ? '请重启 DeepSeek Harness 桌面端使新版本生效。'
                     : `当前版本 v${info.update.currentVersion || info.version || '1.0.0'}，点击右侧按钮即可手动更新。`),
+                Array.isArray(info.update.releaseNotes) && info.update.releaseNotes.length > 0
+                  ? h('ul', { style: { margin: '8px 0 0', paddingLeft: 18, fontSize: 12.5, opacity: 0.86, lineHeight: 1.6 } },
+                      info.update.releaseNotes.map((note, idx) => h('li', { key: idx }, note)))
+                  : null,
                 updateError
                   ? h('div', { style: { ...S.warning, marginTop: 4 } }, `更新失败：${updateError}`)
                   : null),
