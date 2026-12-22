@@ -870,9 +870,11 @@ function webInfo() {
   const port = server && server.address() ? server.address().port : null
   const lanUrls = listLanUrls(port)
   const pairLink = active ? currentPairLink() : null
+  const effectiveVersion = (updateStatus.needsRestart && updateStatus.updatedTo) ? updateStatus.updatedTo : VERSION
   return {
     service: 'dsh-link',
-    version: VERSION,
+    version: effectiveVersion,
+    runningVersion: VERSION,
     port,
     publicUrl: readPublicUrl(),
     lanUrls,
@@ -938,7 +940,9 @@ async function fetchRemoteText(url, timeoutMs = 10_000) {
 
 async function fetchPluginFileFromMirrors(file, ref = UPDATE_BRANCH, timeoutMs = 6000) {
   const cacheBust = Date.now()
+  const relayCfg = loadRelayConfig({ autoCreate: false })
   const urls = [
+    ...(relayCfg?.url ? [`${relayCfg.url}/plugin-update/${encodeURIComponent(ref)}/${file}`] : []),
     `https://raw.githubusercontent.com/${UPDATE_REPO}/${encodeURIComponent(ref)}/${file}?t=${cacheBust}`,
     `https://cdn.jsdelivr.net/gh/${UPDATE_REPO}@${encodeURIComponent(ref)}/${file}`,
     `https://fastly.jsdelivr.net/gh/${UPDATE_REPO}@${encodeURIComponent(ref)}/${file}`,
@@ -968,7 +972,9 @@ async function checkPluginUpdate(force = false) {
   updateCheckInFlight = true
   try {
     const cacheBust = Date.now()
+    const relayCfg = loadRelayConfig({ autoCreate: false })
     const candidates = [
+      ...(relayCfg?.url ? [`${relayCfg.url}/plugin-update/${encodeURIComponent(UPDATE_BRANCH)}/package.json`] : []),
       `https://raw.githubusercontent.com/${UPDATE_REPO}/${UPDATE_BRANCH}/package.json?t=${cacheBust}`,
       `https://cdn.jsdelivr.net/gh/${UPDATE_REPO}@${UPDATE_BRANCH}/package.json`,
       `https://fastly.jsdelivr.net/gh/${UPDATE_REPO}@${UPDATE_BRANCH}/package.json`,

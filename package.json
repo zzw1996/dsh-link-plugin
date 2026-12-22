@@ -1,11 +1,10 @@
 {
   "name": "dsh-link-plugin",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "DSH Link: private gateway plugin connecting DeepSeek Harness to the native DSH Link iOS app",
   "releaseNotes": [
-    "验证国内多源 CDN 手动一键更新链路（v1.0.4 → v1.0.5）",
-    "支持展示本次更新日志并保留原有设备配对与中转配置",
-    "更新完成后重启 DSH Desktop 即可生效"
+    "更新完成后「插件」状态卡立即显示新版本号（标注「重启生效」）",
+    "新增自有中转服务器插件更新镜像（/relay/plugin-update），国内 Windows 无代理也能 100% 稳定检测与更新"
   ],
   "license": "MIT",
   "keywords": [

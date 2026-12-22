@@ -225,7 +225,9 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12, marginBottom: 16 } },
           h(StatusCard, {
             title: '插件', color: '#22c55e', status: '运行中',
-            detail: `v${info.version || '1.0.0'} · 网关 :${info.port || '—'}`,
+            detail: info.update && info.update.needsRestart
+              ? `v${info.update.updatedTo || info.version}（重启生效） · 网关 :${info.port || '—'}`
+              : `v${info.version || '1.0.0'} · 网关 :${info.port || '—'}`,
           }),
           h(StatusCard, {
             title: '远程连接', color: remoteColor, status: remoteText,
