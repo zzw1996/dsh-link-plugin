@@ -936,6 +936,28 @@ async function fetchRemoteText(url, timeoutMs = 10_000) {
   }
 }
 
+async function fetchPluginFileFromMirrors(file, ref = UPDATE_BRANCH, timeoutMs = 6000) {
+  const cacheBust = Date.now()
+  const urls = [
+    `https://raw.githubusercontent.com/${UPDATE_REPO}/${encodeURIComponent(ref)}/${file}?t=${cacheBust}`,
+    `https://cdn.jsdelivr.net/gh/${UPDATE_REPO}@${encodeURIComponent(ref)}/${file}`,
+    `https://fastly.jsdelivr.net/gh/${UPDATE_REPO}@${encodeURIComponent(ref)}/${file}`,
+  ]
+  try {
+    return await Promise.any(urls.map((u) => fetchRemoteText(u, timeoutMs)))
+  } catch {
+    const apiText = await fetchRemoteText(
+      `https://api.github.com/repos/${UPDATE_REPO}/contents/${file}?ref=${encodeURIComponent(ref)}`,
+      timeoutMs,
+    )
+    const apiJson = JSON.parse(apiText)
+    if (apiJson?.content) {
+      return Buffer.from(String(apiJson.content).replace(/\s+/g, ''), 'base64').toString('utf8')
+    }
+    throw new Error(`无法获取 ${file}`)
+  }
+}
+
 async function checkPluginUpdate(force = false) {
   if (!UPDATE_REPO) return updateStatus
   if (updateStatus.needsRestart) return updateStatus
@@ -946,25 +968,36 @@ async function checkPluginUpdate(force = false) {
   updateCheckInFlight = true
   try {
     const cacheBust = Date.now()
-    let rawPkgText = null
-    try {
-      rawPkgText = await fetchRemoteText(
-        `https://raw.githubusercontent.com/${UPDATE_REPO}/${UPDATE_BRANCH}/package.json?t=${cacheBust}`,
-        8000,
-      )
-    } catch {
+    const candidates = [
+      `https://raw.githubusercontent.com/${UPDATE_REPO}/${UPDATE_BRANCH}/package.json?t=${cacheBust}`,
+      `https://cdn.jsdelivr.net/gh/${UPDATE_REPO}@${UPDATE_BRANCH}/package.json`,
+      `https://fastly.jsdelivr.net/gh/${UPDATE_REPO}@${UPDATE_BRANCH}/package.json`,
+    ]
+    const results = await Promise.allSettled(candidates.map((u) => fetchRemoteText(u, 5500)))
+    let bestPkg = null
+    for (const r of results) {
+      if (r.status !== 'fulfilled' || !r.value) continue
+      try {
+        const parsed = JSON.parse(r.value)
+        const v = typeof parsed?.version === 'string' ? parsed.version.trim() : ''
+        if (!v) continue
+        if (!bestPkg || compareSemver(v, bestPkg.version) > 0) {
+          bestPkg = parsed
+        }
+      } catch { /* ignore malformed mirror response */ }
+    }
+    if (!bestPkg) {
       const apiText = await fetchRemoteText(
         `https://api.github.com/repos/${UPDATE_REPO}/contents/package.json?ref=${encodeURIComponent(UPDATE_BRANCH)}`,
-        8000,
+        6000,
       )
       const apiJson = JSON.parse(apiText)
       if (apiJson?.content) {
-        rawPkgText = Buffer.from(String(apiJson.content).replace(/\s+/g, ''), 'base64').toString('utf8')
+        bestPkg = JSON.parse(Buffer.from(String(apiJson.content).replace(/\s+/g, ''), 'base64').toString('utf8'))
       }
     }
-    const remotePkg = JSON.parse(rawPkgText || '{}')
-    const latestVersion = typeof remotePkg?.version === 'string' ? remotePkg.version.trim() : null
-    const rawNotes = remotePkg?.releaseNotes
+    const latestVersion = typeof bestPkg?.version === 'string' ? bestPkg.version.trim() : null
+    const rawNotes = bestPkg?.releaseNotes
     const releaseNotes = Array.isArray(rawNotes)
       ? rawNotes.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 8)
       : (typeof rawNotes === 'string' && rawNotes.trim() ? [rawNotes.trim()] : [])
@@ -1000,11 +1033,15 @@ async function applyPluginUpdate() {
   const targetVersion = updateStatus.latestVersion
   updateStatus = { ...updateStatus, updating: true, error: null }
   try {
-    const cacheBust = Date.now()
+    const tagRef = `v${targetVersion.replace(/^v/i, '')}`
     const downloaded = []
     for (const file of UPDATE_FILES) {
-      const url = `https://raw.githubusercontent.com/${UPDATE_REPO}/${UPDATE_BRANCH}/${file}?t=${cacheBust}`
-      const content = await fetchRemoteText(url, 15_000)
+      let content
+      try {
+        content = await fetchPluginFileFromMirrors(file, tagRef, 10_000)
+      } catch {
+        content = await fetchPluginFileFromMirrors(file, UPDATE_BRANCH, 10_000)
+      }
       if (!content || content.trim().length === 0) {
         throw new Error(`下载 ${file} 失败（内容为空）`)
       }
